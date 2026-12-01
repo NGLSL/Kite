@@ -420,6 +420,7 @@ struct State {
     /// 用户主动点了重新扫描；完成后给设置页一条可见反馈。
     rescan_pending: bool,
     files_mode: bool,
+    file_mode_exit_armed: bool,
     file_filter: crate::file_search::FileFilter,
     /// 内置文件搜索控制器。查询与采集均在控制器后台线程执行；UI 只消费快照。
     pub(crate) file_search_controller: std::sync::Arc<crate::file_search::Controller>,
@@ -430,8 +431,12 @@ struct State {
     pub(crate) file_search_confirm_open: bool,
     pub(crate) file_search_snapshot: crate::file_search::Snapshot,
     file_query_generation: u64,
+    /// 当前已展示列表所属的文件查询代际；同代际后台刷新保留浏览位置。
+    displayed_file_query_generation: Option<u64>,
     /// 当前代际是否有一个后台文件查询在途。旧代际返回时不能修改这个状态。
     file_query_in_flight: bool,
+    /// 当前查询是否已返回过结果；后台重查空结果时保留空态，避免反复显示加载提示。
+    file_query_has_response: bool,
     /// 索引在当前查询期间发生变化，等当前结果落地后补一次查询。
     file_query_dirty: bool,
     /// 发起在途查询时观察到的索引 revision，用于漏掉轮询事件时兜底。

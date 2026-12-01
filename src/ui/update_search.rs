@@ -35,6 +35,9 @@ pub(super) fn handle(state: &mut State, message: Message) -> Task<Message> {
                     return launch_alt_digit(state, i);
                 }
             }
+            if state.query != q {
+                state.file_mode_exit_armed = false;
+            }
             state.query = q;
             // Full 可能在窗口可见时已完成；输入新查询前采用它，避免继续查旧索引。
             apply_pending_full(state);
@@ -56,6 +59,7 @@ pub(super) fn handle(state: &mut State, message: Message) -> Task<Message> {
             ])
         }
         Message::ClearQuery => {
+            state.file_mode_exit_armed = false;
             state.query.clear();
             state.request_direct_path();
             state.navigation_mode = NavigationMode::Input;
@@ -83,6 +87,7 @@ pub(super) fn handle(state: &mut State, message: Message) -> Task<Message> {
             launch_selected(state)
         }
         Message::ToggleFiles => {
+            state.file_mode_exit_armed = false;
             state.files_mode = !state.files_mode;
             if !state.files_mode {
                 state.file_filter = crate::file_search::FileFilter::All;
@@ -145,6 +150,7 @@ pub(super) fn handle(state: &mut State, message: Message) -> Task<Message> {
             state.file_search_controller.stop();
             state.invalidate_file_search();
             state.files_mode = false;
+            state.file_mode_exit_armed = false;
             state.file_filter = crate::file_search::FileFilter::All;
             state.refresh_results();
             flash(state, "文件搜索已关闭")
@@ -242,6 +248,7 @@ pub(super) fn handle(state: &mut State, message: Message) -> Task<Message> {
                 return Task::none();
             }
             state.file_filter = filter;
+            state.file_mode_exit_armed = false;
             state.navigation_mode = NavigationMode::Input;
             state.request_file_search();
             state.refresh_results();
@@ -265,7 +272,18 @@ pub(super) fn handle(state: &mut State, message: Message) -> Task<Message> {
                 });
                 return Task::none();
             }
+            let results_changed = !state.file_query_has_response
+                || state.file_results.len() != hits.len()
+                || state.file_results.iter().zip(&hits).any(|(old, new)| {
+                    old.item.id != new.item.id
+                        || old.item.display_name != new.item.display_name
+                        || old.item.target != new.item.target
+                        || old.item.icon != new.item.icon
+                        || old.item.source != new.item.source
+                        || old.action != new.action
+                });
             state.file_query_in_flight = false;
+            state.file_query_has_response = true;
             state.qlog(|| {
                 format!(
                     "file search ready generation={generation} query={query:?} hits={} elapsed={elapsed_us}us",
@@ -273,7 +291,9 @@ pub(super) fn handle(state: &mut State, message: Message) -> Task<Message> {
                 )
             });
             state.file_results = hits;
-            state.refresh_results();
+            if results_changed {
+                state.refresh_results();
+            }
             let revision_changed =
                 state.file_search_controller.snapshot().revision != state.file_query_revision;
             let refresh_needed = state.file_query_dirty || revision_changed;
@@ -294,8 +314,11 @@ pub(super) fn handle(state: &mut State, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::AppSearchReady(generation, query, hits, elapsed_us, index_generation) => {
-            state.apply_app_search_ready(generation, query, hits, elapsed_us, index_generation);
-            sync_scroll(state)
+            if state.apply_app_search_ready(generation, query, hits, elapsed_us, index_generation) {
+                sync_scroll(state)
+            } else {
+                Task::none()
+            }
         }
         Message::CursorMoved(p) => {
             state.cursor.set(p);

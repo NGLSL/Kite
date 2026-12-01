@@ -333,6 +333,261 @@ fn files_mode_ranks_file_hits_before_apps() {
 }
 
 #[test]
+fn file_search_waiting_or_empty_never_becomes_web_search_results() {
+    use crate::ui::interaction::update;
+    use crate::ui::Message;
+
+    let mut state = test_state("Mumu挂机");
+    state.files_mode = true;
+    state.file_query_in_flight = true;
+    state.query_log = false;
+    let task = update(
+        &mut state,
+        Message::AppSearchReady(0, "Mumu挂机".into(), vec![], 0, 0),
+    );
+    assert!(state.file_query_in_flight);
+    assert!(
+        state.results.is_empty(),
+        "文件查询尚未返回时不得显示网页搜索代替结果"
+    );
+    assert_eq!(task.units(), 1);
+
+    state.file_query_in_flight = false;
+    let _ = update(
+        &mut state,
+        Message::AppSearchReady(0, "Mumu挂机".into(), vec![], 0, 0),
+    );
+    assert!(state.results.is_empty(), "文件无匹配时保持文件搜索语义");
+    let file_generation = state.file_query_generation;
+    let _ = update(
+        &mut state,
+        Message::FileSearchReady(file_generation, "Mumu挂机".into(), vec![], 0),
+    );
+    assert!(state.file_query_has_response, "空结果也标记查询已完成");
+    state.file_query_in_flight = true;
+    assert!(state.file_query_has_response, "后台刷新保留空结果状态");
+    let _ = update(&mut state, Message::QueryChanged("Mumu助手".into()));
+    assert!(!state.file_query_has_response, "更换关键词重新显示查询进度");
+}
+
+#[test]
+fn background_file_refresh_preserves_navigation_without_scrolling() {
+    use crate::model::{AppItem, SearchResult};
+    use crate::ui::interaction::update;
+    use crate::ui::{Message, NavigationMode};
+
+    let mut state = test_state("report");
+    state.files_mode = true;
+    state.query_log = false;
+    let hits: Vec<_> = (0..24)
+        .map(|i| {
+            SearchResult::scored(
+                AppItem::scanned(
+                    format!("file:{i}"),
+                    format!("report-{i}.txt"),
+                    format!(r"C:\Reports\report-{i}.txt"),
+                    None,
+                    None,
+                    "file-search",
+                ),
+                400,
+                "file",
+            )
+        })
+        .collect();
+    let file_generation = state.file_query_generation;
+    let index_generation = state.index_generation;
+    let _ = update(
+        &mut state,
+        Message::FileSearchReady(file_generation, "report".into(), hits.clone(), 0),
+    );
+    let generation = state.app_query_generation;
+    let initial_task = update(
+        &mut state,
+        Message::AppSearchReady(generation, "report".into(), vec![], 0, index_generation),
+    );
+    assert_eq!(initial_task.units(), 1, "首次结果应定位到开头");
+    let _ = update(&mut state, Message::HoverSelect(12));
+
+    // 重复刷新、结果重排、选中项消失、列表缩短都不能把滚动位置顶回开头。
+    let mut reordered = hits.clone();
+    reordered.rotate_left(1);
+    let mut removed = reordered.clone();
+    removed.remove(11);
+    let shortened = vec![hits[23].clone()];
+    for (refreshed, expected_index, expected_id) in [
+        (hits, 12, Some("file:12")),
+        (reordered, 11, Some("file:12")),
+        (removed, 11, Some("file:13")),
+        (shortened, 0, Some("file:23")),
+    ] {
+        state.hover_suppressed = true;
+        let _ = update(
+            &mut state,
+            Message::FileSearchReady(file_generation, "report".into(), refreshed, 0),
+        );
+        let generation = state.app_query_generation;
+        let task = update(
+            &mut state,
+            Message::AppSearchReady(generation, "report".into(), vec![], 0, index_generation),
+        );
+        assert_eq!(task.units(), 0, "后台刷新不得发出滚动到顶部的操作");
+        assert_eq!(state.selected, expected_index);
+        assert_eq!(
+            state
+                .results
+                .get(state.selected)
+                .map(|hit| hit.item.id.as_str()),
+            expected_id
+        );
+        assert_eq!(state.navigation_mode, NavigationMode::Results);
+        assert!(state.hover_suppressed, "后台刷新保留键盘导航的悬停抑制");
+        assert!(!state.results_stale, "刷新落地后仍可启动当前结果");
+    }
+}
+
+#[test]
+fn new_file_query_or_filter_resets_navigation_and_scroll() {
+    use crate::ui::interaction::update;
+    use crate::ui::{Message, NavigationMode};
+
+    let mut state = test_state("report");
+    state.files_mode = true;
+    state.query_log = false;
+    for change in [
+        Message::QueryChanged("reports".into()),
+        Message::FileFilterChanged(FileFilter::Documents),
+        Message::ToggleFiles,
+    ] {
+        let generation = state.app_query_generation;
+        let query = state.query.clone();
+        let index_generation = state.index_generation;
+        let _ = update(
+            &mut state,
+            Message::AppSearchReady(
+                generation,
+                query,
+                vec![settings_result()],
+                0,
+                index_generation,
+            ),
+        );
+        state.selected = state.results.len() - 1;
+        state.navigation_mode = NavigationMode::Results;
+        let _ = update(&mut state, change);
+        let generation = state.app_query_generation;
+        let query = state.query.clone();
+        let index_generation = state.index_generation;
+        let task = update(
+            &mut state,
+            Message::AppSearchReady(
+                generation,
+                query,
+                vec![settings_result()],
+                0,
+                index_generation,
+            ),
+        );
+        assert_eq!(task.units(), 1, "新查询、筛选或模式应重新定位");
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.navigation_mode, NavigationMode::Input);
+    }
+}
+
+#[test]
+fn stale_app_response_does_not_scroll_or_change_navigation() {
+    use crate::ui::interaction::update;
+    use crate::ui::{Message, NavigationMode};
+
+    let mut state = test_state("report");
+    state.files_mode = true;
+    state.query_log = false;
+    state.selected = 0;
+    state.navigation_mode = NavigationMode::Results;
+    for response in [
+        Message::AppSearchReady(1, "report".into(), vec![], 0, 0),
+        Message::AppSearchReady(0, "old".into(), vec![], 0, 0),
+        Message::AppSearchReady(0, "report".into(), vec![], 0, 1),
+    ] {
+        let task = update(&mut state, response);
+        assert_eq!(task.units(), 0, "过期响应不得触发滚动");
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.navigation_mode, NavigationMode::Results);
+        assert_eq!(state.results[0].item.id, "kite:settings");
+    }
+}
+
+#[test]
+fn files_show_matches_beyond_the_first_twenty_in_one_response() {
+    use crate::model::{AppItem, SearchResult};
+    use crate::ui::interaction::update;
+    use crate::ui::Message;
+
+    let mut state = test_state("MuMu");
+    state.files_mode = true;
+    state.query_log = false;
+    let hits = (0..200)
+        .map(|i| {
+            SearchResult::scored(
+                AppItem::scanned(
+                    format!("file:{i}"),
+                    if i == 146 {
+                        "MuMu挂机助手.exe".into()
+                    } else {
+                        format!("MuMu-{i}.txt")
+                    },
+                    format!(r"D:\Files\MuMu-{i}"),
+                    None,
+                    None,
+                    "file-search",
+                ),
+                400,
+                "file",
+            )
+        })
+        .collect();
+    let _ = update(
+        &mut state,
+        Message::FileSearchReady(0, "MuMu".into(), hits, 0),
+    );
+    let generation = state.app_query_generation;
+    let _ = update(
+        &mut state,
+        Message::AppSearchReady(generation, "MuMu".into(), vec![], 0, 0),
+    );
+    assert_eq!(state.results.len(), 200);
+    assert_eq!(state.results[146].item.display_name, "MuMu挂机助手.exe");
+}
+
+#[test]
+fn identical_file_refresh_keeps_the_current_list_launchable() {
+    use crate::ui::interaction::update;
+    use crate::ui::Message;
+
+    let mut state = test_state("MuMu");
+    state.files_mode = true;
+    state.query_log = false;
+    let hits = vec![settings_result()];
+    let _ = update(
+        &mut state,
+        Message::FileSearchReady(0, "MuMu".into(), hits.clone(), 0),
+    );
+    let generation = state.app_query_generation;
+    let _ = update(
+        &mut state,
+        Message::AppSearchReady(generation, "MuMu".into(), vec![], 0, 0),
+    );
+    let submitted = state.app_search_worker.latest_seq();
+    let _ = update(
+        &mut state,
+        Message::FileSearchReady(0, "MuMu".into(), hits, 0),
+    );
+    assert_eq!(state.app_search_worker.latest_seq(), submitted);
+    assert_eq!(state.app_query_generation, generation);
+    assert!(state.results_are_launchable());
+}
+
+#[test]
 fn non_files_mode_still_appends_file_hits_after_apps() {
     let mut state = test_state("test");
     state.files_mode = false;

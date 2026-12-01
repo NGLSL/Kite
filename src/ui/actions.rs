@@ -413,6 +413,9 @@ pub(super) fn on_key(
     if state.hidden {
         return Task::none();
     }
+    if !matches!(key, Key::Named(Named::Backspace)) {
+        state.file_mode_exit_armed = false;
+    }
     if state.hotkey_recording {
         return hotkey_record_key(state, key, mods);
     }
@@ -590,6 +593,12 @@ pub(super) fn on_key(
                     state.refresh_results();
                     return focus(search_view::input_id());
                 } else if state.files_mode {
+                    if !state.file_mode_exit_armed {
+                        state.file_mode_exit_armed = true;
+                        state.navigation_mode = NavigationMode::Input;
+                        return focus(search_view::input_id());
+                    }
+                    state.file_mode_exit_armed = false;
                     state.files_mode = false;
                     state.file_filter = crate::file_search::FileFilter::All;
                     state.file_search_confirm_open = false;
@@ -722,7 +731,9 @@ pub(super) fn launch_alt_digit(state: &mut State, i: usize) -> Task<Message> {
 
 /// 选中行滚入可视区（保留上方两行），对应前端滚动定位行为。
 pub(super) fn sync_scroll(state: &State) -> Task<Message> {
-    let row_idx = if state.query.trim().is_empty() {
+    let row_idx = if state.files_mode {
+        state.selected
+    } else if state.query.trim().is_empty() {
         if state.selected < state.grid_recent_count {
             state.selected / 8
         } else {
@@ -817,9 +828,16 @@ pub(super) fn move_selection_2col(state: &mut State, key: &Named) -> Task<Messag
     sync_scroll(state)
 }
 
-/// 非空查询结果的导航：少于一整列时视觉上是单列，四个方向都按列表顺序移动；
-/// 出现第二列后再使用四行双列的二维移动规则。
+/// 文件结果按单列上下移动。应用结果少于一整列时四个方向按列表顺序移动，
+/// 出现第二列后使用四行双列的二维移动规则。
 fn move_selection_query(state: &mut State, key: &Named) -> Task<Message> {
+    if state.files_mode {
+        return match key {
+            Named::ArrowUp => move_selection(state, -1),
+            Named::ArrowDown => move_selection(state, 1),
+            _ => Task::none(),
+        };
+    }
     if state.results.len() <= 4 {
         return match key {
             Named::ArrowUp | Named::ArrowLeft => move_selection(state, -1),
@@ -952,6 +970,7 @@ pub(super) fn exec_result_action(
             }
             // 内置：切换文件搜索模式
             if item.id == "kite:action:files" {
+                state.file_mode_exit_armed = false;
                 state.files_mode = !state.files_mode;
                 if !state.files_mode {
                     state.file_filter = crate::file_search::FileFilter::All;
@@ -1330,6 +1349,85 @@ mod interactive_log_gate_tests {
     }
 }
 
+#[cfg(test)]
+mod file_mode_backspace_tests {
+    use super::super::interaction::update;
+    use super::super::test_support::test_state;
+    use super::*;
+    use iced::keyboard::key::Code;
+
+    fn backspace(state: &mut State) {
+        // Iced also publishes on_input for an empty Backspace.
+        let _ = update(state, Message::QueryChanged(state.query.clone()));
+        let _ = update(
+            state,
+            Message::KeyPressed(
+                Key::Named(Named::Backspace),
+                Physical::Code(Code::Backspace),
+                Modifiers::empty(),
+            ),
+        );
+    }
+
+    #[test]
+    fn empty_file_mode_requires_two_backspaces() {
+        let mut state = test_state("");
+        state.files_mode = true;
+        state.file_filter = crate::file_search::FileFilter::Images;
+        backspace(&mut state);
+        assert!(state.files_mode, "第一次退格保留文件模式");
+        assert_eq!(state.file_filter, crate::file_search::FileFilter::Images);
+        backspace(&mut state);
+        assert!(!state.files_mode, "第二次退格返回应用搜索");
+        assert_eq!(state.file_filter, crate::file_search::FileFilter::All);
+        assert!(!state.hidden);
+    }
+
+    #[test]
+    fn deleting_the_last_character_does_not_arm_file_mode_exit() {
+        let mut state = test_state("x");
+        state.files_mode = true;
+        // The subscription captures the nonempty input before Iced deletes it.
+        let _ = update(&mut state, Message::QueryChanged(String::new()));
+        let message = super::super::keyboard::file_mode_keyboard_message((
+            true,
+            Message::KeyPressed(
+                Key::Named(Named::Backspace),
+                Physical::Code(Code::Backspace),
+                Modifiers::empty(),
+            ),
+        ));
+        assert!(message.is_none());
+        backspace(&mut state);
+        assert!(state.files_mode, "删完最后一字后仍需两次空输入退格");
+        backspace(&mut state);
+        assert!(!state.files_mode);
+    }
+
+    #[test]
+    fn typing_navigation_and_mode_switch_clear_exit_selection() {
+        let mut state = test_state("");
+        state.files_mode = true;
+        backspace(&mut state);
+        let _ = on_key(
+            &mut state,
+            Key::Named(Named::ArrowLeft),
+            Physical::Code(Code::ArrowLeft),
+            Modifiers::empty(),
+        );
+        backspace(&mut state);
+        assert!(state.files_mode, "其他按键取消退格选中状态");
+        let _ = update(&mut state, Message::QueryChanged("x".into()));
+        let _ = update(&mut state, Message::ClearQuery);
+        backspace(&mut state);
+        assert!(state.files_mode, "重新输入后需要重新按两次退格");
+        let _ = update(&mut state, Message::ToggleFiles);
+        let _ = update(&mut state, Message::ToggleFiles);
+        backspace(&mut state);
+        assert!(state.files_mode, "重新进入文件模式后需要重新按两次退格");
+    }
+}
+
 /// 把逻辑尺寸窗口摆到光标所在显示器工作区中心（物理定位 → 按窗口当前 scale 转逻辑）。
 pub(super) fn place_on_cursor_monitor_task(
     id: window::Id,
@@ -1357,6 +1455,7 @@ pub(super) fn show_launcher(state: &mut State) -> Task<Message> {
     super::interaction::apply_pending_full(state);
     // 热键/托盘唤起只还原主启动器搜索；JSON 工具窗独立，不随唤起关闭。
     state.settings_open = false;
+    state.file_mode_exit_armed = false;
     state.plugin_docs_open = None;
     state.navigation_mode = NavigationMode::Input;
     state.hidden = false;
@@ -1386,6 +1485,7 @@ pub(super) fn show_launcher(state: &mut State) -> Task<Message> {
 }
 
 pub(super) fn hide(state: &mut State) {
+    state.file_mode_exit_armed = false;
     state.hidden = true;
     state.navigation_mode = NavigationMode::Input;
     state.ime_composing = false;

@@ -31,7 +31,17 @@ pub(super) fn results_area<'a>(state: &'a State, tokens: ThemeTokens) -> Element
             .count()
             < 2
     {
-        return file_search_empty_state(tokens);
+        return file_search_message(tokens, "输入文件名关键词", "输入至少 2 个字符开始搜索文件");
+    }
+
+    if state.files_mode
+        && state.provider_mode.is_none()
+        && state.file_search_snapshot.phase == crate::file_search::Phase::Ready
+        && state.file_query_in_flight
+        && !state.file_query_has_response
+        && state.file_results.is_empty()
+    {
+        return file_search_message(tokens, "正在搜索文件…", "搜索结果会自动显示");
     }
 
     if state.query.trim().is_empty() && state.provider_mode.is_none() && !state.files_mode {
@@ -39,6 +49,9 @@ pub(super) fn results_area<'a>(state: &'a State, tokens: ThemeTokens) -> Element
     }
 
     if state.results.is_empty() {
+        if state.files_mode && state.provider_mode.is_none() {
+            return file_search_message(tokens, "没有找到匹配的文件", "试试文件名中的其他关键词");
+        }
         if let Some(act) = &state.provider_mode {
             let (title, sub) = if let Some(err) = &state.plugin_flash {
                 ("插件暂时不可用", err.as_str())
@@ -99,19 +112,20 @@ pub(super) fn results_area<'a>(state: &'a State, tokens: ThemeTokens) -> Element
             .into();
     }
 
-    // 非空 Query：横向双列卡片流（2-Column Cards）
-    two_column_results(state, tokens)
+    search_results_list(state, tokens)
 }
 
-fn file_search_empty_state(tokens: ThemeTokens) -> Element<'static, Message> {
+fn file_search_message(
+    tokens: ThemeTokens,
+    title: &'static str,
+    subtitle: &'static str,
+) -> Element<'static, Message> {
     let empty = column![
-        text("输入文件名关键词")
+        text(title)
             .size(14.0)
             .color(tokens.text_primary)
             .font(name_font()),
-        text("输入至少 2 个字符开始搜索文件")
-            .size(12.0)
-            .color(tokens.text_muted),
+        text(subtitle).size(12.0).color(tokens.text_muted),
     ]
     .spacing(6.0)
     .align_x(alignment::Alignment::Center);
@@ -348,12 +362,12 @@ fn grid_tile<'a>(
     area.into()
 }
 
-/// 横向双列卡片流（非空 Query 状态）：左右对称充分利用 640px 空间
-fn two_column_results<'a>(state: &'a State, tokens: ThemeTokens) -> Element<'a, Message> {
+/// 文件使用单列展示名称与路径，其余搜索沿用双列卡片。
+fn search_results_list<'a>(state: &'a State, tokens: ThemeTokens) -> Element<'a, Message> {
     let mut list = column![].spacing(6.0).width(Length::Fill);
     // File-search status is a control row, not a normal result. Give it the
     // whole list width so its next action and progress detail stay readable;
-    // regular results continue to use the compact two-column layout below.
+    // Regular results use a single file column or the compact application grid.
     let mut regular: Vec<(usize, &'a crate::model::SearchResult)> = Vec::new();
     for (index, result) in state.results.iter().enumerate() {
         if result.item.source == "file-search-status" {
@@ -365,24 +379,30 @@ fn two_column_results<'a>(state: &'a State, tokens: ThemeTokens) -> Element<'a, 
     let n = regular.len();
     let chunks = (n + 7) / 8;
 
-    for c in 0..chunks {
-        let base = c * 8;
-        for r in 0..4 {
-            let left_idx = base + r;
-            let right_idx = base + r + 4;
-            if left_idx >= n {
-                break;
+    if state.files_mode {
+        for (index, result) in regular {
+            list = list.push(result_card(state, result, index, tokens));
+        }
+    } else {
+        for c in 0..chunks {
+            let base = c * 8;
+            for r in 0..4 {
+                let left_idx = base + r;
+                let right_idx = base + r + 4;
+                if left_idx >= n {
+                    break;
+                }
+                let (left_result_index, left_result) = regular[left_idx];
+                let left_elem = result_card(state, left_result, left_result_index, tokens);
+                let right_elem: Element<'_, Message> = if right_idx < n {
+                    let (right_result_index, right_result) = regular[right_idx];
+                    result_card(state, right_result, right_result_index, tokens)
+                } else {
+                    Space::new().width(Length::FillPortion(1)).into()
+                };
+                let row_elem = row![left_elem, right_elem].spacing(8.0).width(Length::Fill);
+                list = list.push(row_elem);
             }
-            let (left_result_index, left_result) = regular[left_idx];
-            let left_elem = result_card(state, left_result, left_result_index, tokens);
-            let right_elem: Element<'_, Message> = if right_idx < n {
-                let (right_result_index, right_result) = regular[right_idx];
-                result_card(state, right_result, right_result_index, tokens)
-            } else {
-                Space::new().width(Length::FillPortion(1)).into()
-            };
-            let row_elem = row![left_elem, right_elem].spacing(8.0).width(Length::Fill);
-            list = list.push(row_elem);
         }
     }
 
@@ -523,7 +543,8 @@ fn result_card<'a>(
         _ => Some("应用"),
     };
 
-    let title_str = truncate_display_label(&r.item.display_name, 14);
+    let title_limit = if state.files_mode { 40 } else { 14 };
+    let title_str = truncate_display_label(&r.item.display_name, title_limit);
     let mut title_row = row![text(title_str)
         .size(13.5)
         .font(name_font())
@@ -551,7 +572,8 @@ fn result_card<'a>(
         title_row = title_row.push(tag_pill);
     }
 
-    let subtitle = truncate_middle(&r.item.target, 28);
+    let path_limit = if state.files_mode { 68 } else { 28 };
+    let subtitle = truncate_middle(&r.item.target, path_limit);
     let sub_text = text(subtitle)
         .size(11.0)
         .color(tokens.text_muted)

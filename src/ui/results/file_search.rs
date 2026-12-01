@@ -116,35 +116,49 @@ pub(crate) fn build_indexed_file_results_with_cancel(
         return Vec::new();
     }
 
-    match controller.query_with_cancel(query, 20, filter, Arc::clone(&cancel)) {
-        Ok(hits) => hits
-            .into_iter()
-            .take_while(|_| !cancel.load(Ordering::Acquire))
-            .map(|hit| {
-                let (id, source, action) = if let Some(raw_path) = hit.raw_path {
-                    (
-                        raw_file_id(&raw_path),
-                        "file-search-raw",
-                        ResultAction::OpenFileUtf16 { path: raw_path },
-                    )
+    match controller.query_with_cancel(query, search::MAX_RESULTS, filter, Arc::clone(&cancel)) {
+        Ok(mut hits) => {
+            // Present runnable files before directories and build intermediates.
+            // Keep the index order within each group so refreshes remain stable.
+            hits.sort_by_key(|hit| {
+                if hit.is_folder {
+                    return 2;
+                }
+                let extension = hit.name.rsplit('.').next().unwrap_or("");
+                if extension.eq_ignore_ascii_case("exe") || extension.eq_ignore_ascii_case("lnk") {
+                    0
                 } else {
-                    // Keep the long-standing file:<lowercase-path> identity so
-                    // existing pins and history continue to resolve after the
-                    // Keep the long-lived file identity stable across index generations.
-                    let path = hit.path.clone();
-                    (
-                        format!("file:{}", path.to_lowercase()),
-                        "file-search",
-                        ResultAction::OpenFile { path },
-                    )
-                };
-                let mut item = AppItem::scanned(id, hit.name.clone(), hit.path, None, None, source);
-                item.attach_search_fields();
-                item.icon = system::icons::cache_type_icon(icon_dir, &hit.name, hit.is_folder);
-                SearchResult::scored(item, 400, "file")
-                    .with_source_action(ResultSource::File, action)
-            })
-            .collect(),
+                    1
+                }
+            });
+            hits.into_iter()
+                .take_while(|_| !cancel.load(Ordering::Acquire))
+                .map(|hit| {
+                    let (id, source, action) = if let Some(raw_path) = hit.raw_path {
+                        (
+                            raw_file_id(&raw_path),
+                            "file-search-raw",
+                            ResultAction::OpenFileUtf16 { path: raw_path },
+                        )
+                    } else {
+                        // Keep the long-standing file:<lowercase-path> identity so
+                        // existing pins and history resolve across index generations.
+                        let path = hit.path.clone();
+                        (
+                            format!("file:{}", path.to_lowercase()),
+                            "file-search",
+                            ResultAction::OpenFile { path },
+                        )
+                    };
+                    let mut item =
+                        AppItem::scanned(id, hit.name.clone(), hit.path, None, None, source);
+                    item.attach_search_fields();
+                    item.icon = system::icons::cache_type_icon(icon_dir, &hit.name, hit.is_folder);
+                    SearchResult::scored(item, 400, "file")
+                        .with_source_action(ResultSource::File, action)
+                })
+                .collect()
+        }
         Err(_) if cancel.load(Ordering::Acquire) => Vec::new(),
         Err(error) => vec![file_control_result(
             "kite:file-search:error",

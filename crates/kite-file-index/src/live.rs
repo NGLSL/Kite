@@ -727,6 +727,8 @@ impl Overlay {
     }
     fn put_object(&self, key: Key, state: &ObjectState) -> Result<()> {
         self.store.conn.execute("INSERT INTO objects(volume,frn,is_dir,state) VALUES(?1,?2,?3,?4) ON CONFLICT(volume,frn) DO UPDATE SET is_dir=excluded.is_dir,state=excluded.state",params![key.volume,key.frn.to_be_bytes().as_slice(),state.is_dir,serde_json::to_string(state)?])?;
+        self.store
+            .update_names(key.volume, &key.frn.to_be_bytes(), &state.paths)?;
         Ok(())
     }
     fn remove_object(&self, key: Key) -> Result<()> {
@@ -1394,8 +1396,9 @@ fn live_query_inner(
         crate::cancel::check()?;
     }
     let lowercase = query.to_lowercase();
-    let terms: Vec<_> = lowercase
-        .split_whitespace()
+    let query_terms: Vec<_> = lowercase.split_whitespace().collect();
+    let terms: Vec<_> = query_terms
+        .iter()
         .map(|term| Finder::new(term.as_bytes()))
         .collect();
     let mut transform_error = None;
@@ -1455,11 +1458,17 @@ fn live_query_inner(
     }
     if exact_total || paths.len() < limit {
         let mut overlay_steps = 0usize;
-        let mut statement = overlay
-            .store
-            .conn
-            .prepare("SELECT state FROM objects ORDER BY volume,frn")?;
-        let mut rows = statement.query([])?;
+        // Match the compact name cache before decoding full UTF-16 object state.
+        // The original per-path check below retains hard-link and filter semantics.
+        let mut sql = String::from(
+            "SELECT o.state FROM object_names n JOIN objects o USING(volume,frn) WHERE 1",
+        );
+        for _ in &query_terms {
+            sql.push_str(" AND instr(n.names,?) > 0");
+        }
+        sql.push_str(" ORDER BY n.volume,n.frn");
+        let mut statement = overlay.store.conn.prepare(&sql)?;
+        let mut rows = statement.query(rusqlite::params_from_iter(&query_terms))?;
         while let Some(row) = rows.next()? {
             let state: ObjectState = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
             for current in &state.paths {

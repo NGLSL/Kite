@@ -8,6 +8,56 @@ use crate::plugin::{Activation, PanelBlock, PanelData, ResponseMode};
 use crate::ui::theme::ThemeMode;
 
 #[test]
+fn file_results_use_vertical_keyboard_navigation() {
+    use crate::ui::actions::on_key;
+    use iced::keyboard::key::{Code, Named, Physical};
+    use iced::keyboard::Modifiers;
+
+    let mut state = test_state("MuMu");
+    state.files_mode = true;
+    state.results = (0..16)
+        .map(|i| {
+            SearchResult::scored(
+                AppItem::scanned(
+                    format!("file:{i}"),
+                    format!("MuMu-{i}.exe"),
+                    format!(r"D:\Files\MuMu-{i}.exe"),
+                    None,
+                    None,
+                    "file-search",
+                ),
+                400,
+                "file",
+            )
+        })
+        .collect();
+    state.navigation_mode = NavigationMode::Results;
+    for expected in 1..=8 {
+        let _ = on_key(
+            &mut state,
+            iced::keyboard::Key::Named(Named::ArrowDown),
+            Physical::Code(Code::ArrowDown),
+            Modifiers::empty(),
+        );
+        assert_eq!(state.selected, expected);
+    }
+    let _ = on_key(
+        &mut state,
+        iced::keyboard::Key::Named(Named::ArrowRight),
+        Physical::Code(Code::ArrowRight),
+        Modifiers::empty(),
+    );
+    assert_eq!(state.selected, 8);
+    let _ = on_key(
+        &mut state,
+        iced::keyboard::Key::Named(Named::ArrowUp),
+        Physical::Code(Code::ArrowUp),
+        Modifiers::empty(),
+    );
+    assert_eq!(state.selected, 7);
+}
+
+#[test]
 fn test_view_empty_query_grid_dashboard() {
     let mut state = test_state("");
     state.results = (0..16)
@@ -308,7 +358,7 @@ fn test_provider_mode_backspace_exits() {
 }
 
 #[test]
-fn test_backspace_exits_files_mode() {
+fn test_two_backspaces_exit_files_mode() {
     use crate::ui::actions::on_key;
     use iced::keyboard::key::{Code, Named, Physical};
     use iced::keyboard::Modifiers;
@@ -323,11 +373,17 @@ fn test_backspace_exits_files_mode() {
         Physical::Code(Code::Backspace),
         Modifiers::empty(),
     );
-    assert!(!state.files_mode);
-    assert_eq!(
-        state.file_filter,
-        crate::file_search::FileFilter::All
+    assert!(state.files_mode);
+    assert_eq!(state.file_filter, crate::file_search::FileFilter::Images);
+    let _ = view(&state);
+    let _ = on_key(
+        &mut state,
+        iced::keyboard::Key::Named(Named::Backspace),
+        Physical::Code(Code::Backspace),
+        Modifiers::empty(),
     );
+    assert!(!state.files_mode);
+    assert_eq!(state.file_filter, crate::file_search::FileFilter::All);
 }
 
 #[test]

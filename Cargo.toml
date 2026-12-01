@@ -1,6 +1,6 @@
 [package]
 name = "kite"
-version = "0.6.7"
+version = "0.6.8"
 description = "Lightweight Windows launcher"
 license = "Apache-2.0"
 authors = ["Kite Authors"]
@@ -57,3 +57,7 @@ debug = 1
 
 [profile.dev.package."*"]
 debug = false
+
+# 文件索引的扫描热路径在开发版也启用优化，便于验证真实输入响应。
+[profile.dev.package.kite-file-index]
+opt-level = 2

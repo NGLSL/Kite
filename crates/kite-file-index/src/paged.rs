@@ -535,6 +535,15 @@ pub(crate) struct Search {
     packed: Vec<u8>,
     table: Vec<u8>,
     bits: Vec<u8>,
+    matched_query: Option<String>,
+    cached_base: Option<BaseQueryCache>,
+}
+
+struct BaseQueryCache {
+    query: String,
+    shadowed: Option<Vec<u8>>,
+    limit: usize,
+    hits: Vec<BaseHit>,
 }
 
 /// A baseline path selected by the paged name scan.
@@ -559,6 +568,7 @@ fn read_hit(file: &mut File, bytes: u64, offset: u64, buffer: &mut Vec<u8>) -> R
         is_dir: header[0] != 0,
     })
 }
+#[derive(Clone)]
 pub(crate) struct BaseHit {
     pub(crate) path: Vec<u16>,
     pub(crate) is_dir: bool,
@@ -656,6 +666,8 @@ impl Search {
             packed: vec![0; PACKED],
             table: vec![0; IO],
             bits: vec![0; bits],
+            matched_query: None,
+            cached_base: None,
         };
         s.reader.seek_to(ALIGN as u64)?;
         let mut remaining = h.entries * 8;
@@ -731,12 +743,29 @@ impl Search {
             }
         }
         let lowercase = query.to_lowercase();
-        let terms: Vec<_> = lowercase
-            .split_whitespace()
-            .map(|x| Finder::new(x.as_bytes()))
-            .collect();
-        self.bits.fill(0);
-        self.scan_names(Some(&terms), stop_after_limit)?;
+        if stop_after_limit && accept.is_none() {
+            if let Some(cached) = &self.cached_base {
+                if cached.query == lowercase
+                    && cached.shadowed.as_deref() == shadowed
+                    && cached.limit == limit
+                {
+                    crate::cancel::check()?;
+                    return Ok((0, cached.hits.clone()));
+                }
+            }
+        }
+        if self.matched_query.as_deref() != Some(lowercase.as_str()) {
+            // The dictionary is immutable. Keep its match bits across metadata
+            // refreshes and filter changes, but invalidate before a cancellable scan.
+            self.matched_query = None;
+            self.bits.fill(0);
+            let terms: Vec<_> = lowercase
+                .split_whitespace()
+                .map(|x| Finder::new(x.as_bytes()))
+                .collect();
+            self.scan_names(Some(&terms), stop_after_limit)?;
+            self.matched_query = Some(lowercase.clone());
+        }
         let mut total = 0u64;
         let mut selected = Vec::with_capacity(limit);
         let mut filtered = Vec::with_capacity(limit);
@@ -809,6 +838,14 @@ impl Search {
                 offset,
                 &mut path_buffer,
             )?);
+        }
+        if stop_after_limit && accept.is_none() {
+            self.cached_base = Some(BaseQueryCache {
+                query: lowercase,
+                shadowed: shadowed.map(<[u8]>::to_vec),
+                limit,
+                hits: result.clone(),
+            });
         }
         Ok((total, result))
     }
@@ -911,4 +948,92 @@ pub(super) fn serve(snapshot: &Path, index: &Path) -> Result<()> {
         out.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct IndexFiles(std::path::PathBuf);
+    impl Drop for IndexFiles {
+        fn drop(&mut self) {
+            for name in ["corpus.bin", "names.index"] {
+                let _ = std::fs::remove_file(self.0.join(name));
+            }
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn cached_matches_respect_shadow_filter_limit_and_cancelled_scans() {
+        let root = IndexFiles(std::env::temp_dir().join(format!(
+            "kite-paged-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        std::fs::create_dir(&root.0).unwrap();
+        let snapshot = root.0.join("corpus.bin");
+        let index = root.0.join("names.index");
+        {
+            let mut file = File::create(&snapshot).unwrap();
+            file.write_all(super::super::SNAP_MAGIC).unwrap();
+            file.write_all(&3u64.to_le_bytes()).unwrap();
+            for path in [
+                r"D:\Data\MuMu挂机助手.exe",
+                r"D:\Data\MuMu说明.txt",
+                r"D:\Data\report.txt",
+            ] {
+                let bytes: Vec<_> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                file.write_all(&[0]).unwrap();
+                file.write_all(&(bytes.len() as u32).to_le_bytes()).unwrap();
+                file.write_all(&bytes).unwrap();
+            }
+        }
+        build_in_memory(&snapshot, &index).unwrap();
+        let mut search = Search::open_for_live(&snapshot, &index).unwrap();
+        let all = search
+            .query_base_limited_with_shadow("mumu", &[0], 200)
+            .unwrap();
+        assert_eq!(all.len(), 2);
+        let cached = search
+            .query_base_limited_with_shadow("MUMU", &[0], 200)
+            .unwrap();
+        assert_eq!(
+            cached.iter().map(|hit| &hit.path).collect::<Vec<_>>(),
+            all.iter().map(|hit| &hit.path).collect::<Vec<_>>()
+        );
+        let shadowed = search
+            .query_base_limited_with_shadow("mumu", &[1], 200)
+            .unwrap();
+        assert_eq!(shadowed.len(), 1);
+        assert!(String::from_utf16_lossy(&shadowed[0].path).ends_with("MuMu说明.txt"));
+        assert_eq!(
+            search
+                .query_base_limited_with_shadow("mumu", &[0], 1)
+                .unwrap()
+                .len(),
+            1
+        );
+        let filtered = search
+            .query_base_filtered_limited_with_shadow("mumu", &[0], 200, &mut |path, _| {
+                String::from_utf16_lossy(path).ends_with(".txt")
+            })
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        {
+            let _guard = crate::cancel::enter(std::sync::Arc::new(
+                std::sync::atomic::AtomicBool::new(true),
+            ));
+            assert!(search
+                .query_base_limited_with_shadow("report", &[0], 200)
+                .is_err());
+        }
+        assert_eq!(
+            search
+                .query_base_limited_with_shadow("mumu", &[0], 200)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
 }

@@ -143,8 +143,67 @@ impl Store {
             conn,
             previous_shadow: Vec::new(),
         };
+        store.initialize_names()?;
         store.previous_shadow = store.load_shadow(shadow_bytes)?;
         Ok(store)
+    }
+
+    fn initialize_names(&self) -> Result<()> {
+        let transaction = self.conn.unchecked_transaction()?;
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS object_names (
+                 volume INTEGER NOT NULL,
+                 frn BLOB NOT NULL,
+                 names TEXT NOT NULL,
+                 PRIMARY KEY (volume, frn)
+             ) WITHOUT ROWID;
+             CREATE TRIGGER IF NOT EXISTS live_objects_invalidate_names
+             AFTER UPDATE OF state ON objects BEGIN
+                 DELETE FROM object_names WHERE volume=NEW.volume AND frn=NEW.frn;
+             END;
+             CREATE TRIGGER IF NOT EXISTS live_objects_delete_names
+             AFTER DELETE ON objects BEGIN
+                 DELETE FROM object_names WHERE volume=OLD.volume AND frn=OLD.frn;
+             END;",
+        )?;
+        {
+            // Older writers invalidate the derived names through the triggers.
+            // Refill missing rows once at startup, keeping the source state intact.
+            let mut missing = transaction.prepare(
+                "SELECT o.volume,o.frn,o.state FROM objects o
+                 LEFT JOIN object_names n USING(volume,frn)
+                 WHERE n.frn IS NULL ORDER BY o.volume,o.frn",
+            )?;
+            let mut rows = missing.query([])?;
+            while let Some(row) = rows.next()? {
+                crate::cancel::check()?;
+                let state: super::ObjectState = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+                self.update_names(row.get(0)?, row.get_ref(1)?.as_blob()?, &state.paths)?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn update_names(&self, volume: u8, frn: &[u8], paths: &[Vec<u16>]) -> Result<()> {
+        let mut names = String::new();
+        for path in paths {
+            let basename = path
+                .rsplit(|unit| matches!(unit, 0x5c | 0x2f))
+                .next()
+                .unwrap_or(path);
+            if !names.is_empty() {
+                names.push('\n');
+            }
+            names.push_str(&String::from_utf16_lossy(basename).to_lowercase());
+        }
+        self.conn
+            .prepare_cached(
+                "INSERT INTO object_names(volume,frn,names) VALUES(?1,?2,?3)
+             ON CONFLICT(volume,frn) DO UPDATE SET names=excluded.names",
+            )?
+            .execute(params![volume, frn, names])?;
+        Ok(())
     }
 
     pub fn counts(&self) -> Result<(i64, i64)> {
@@ -263,5 +322,136 @@ impl Store {
              PRAGMA wal_checkpoint(TRUNCATE);",
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DatabasePath(std::path::PathBuf);
+
+    impl Drop for DatabasePath {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+            }
+        }
+    }
+
+    fn database() -> DatabasePath {
+        DatabasePath(std::env::temp_dir().join(format!(
+            "kite-name-cache-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )))
+    }
+
+    fn state(paths: &[&str]) -> super::super::ObjectState {
+        super::super::ObjectState {
+            is_dir: false,
+            paths: paths
+                .iter()
+                .map(|path| path.encode_utf16().collect())
+                .collect(),
+            baseline_ordinals: vec![],
+            baseline_paths: vec![],
+        }
+    }
+
+    fn names(store: &Store) -> Option<String> {
+        store
+            .conn
+            .query_row("SELECT names FROM object_names", [], |row| row.get(0))
+            .optional()
+            .unwrap()
+    }
+
+    #[test]
+    fn names_follow_committed_changes_and_repair_older_writes() {
+        let path = database();
+        let binding = serde_json::json!({"test":"names"});
+        let store = Store::open(&path.0, &binding, 0).unwrap();
+        let original = state(&[r"D:\Project\MuMu挂机助手.exe", r"D:\Links\备用助手.exe"]);
+        // An older client writes the authoritative object without a name cache.
+        store
+            .conn
+            .execute(
+                "INSERT INTO objects(volume,frn,is_dir,state) VALUES(68,x'01',0,?1)",
+                [serde_json::to_string(&original).unwrap()],
+            )
+            .unwrap();
+        assert_eq!(names(&store), None);
+        drop(store);
+
+        let mut store = Store::open(&path.0, &binding, 0).unwrap();
+        assert_eq!(
+            names(&store).as_deref(),
+            Some("mumu挂机助手.exe\n备用助手.exe")
+        );
+        let renamed = state(&[r"D:\Renamed\更新助手.exe"]);
+        store.begin().unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE objects SET state=?1",
+                [serde_json::to_string(&renamed).unwrap()],
+            )
+            .unwrap();
+        assert_eq!(
+            names(&store),
+            None,
+            "updating source state invalidates cached names"
+        );
+        store.update_names(68, &[1], &renamed.paths).unwrap();
+        assert_eq!(names(&store).as_deref(), Some("更新助手.exe"));
+        store.rollback().unwrap();
+        assert_eq!(
+            names(&store).as_deref(),
+            Some("mumu挂机助手.exe\n备用助手.exe")
+        );
+
+        store.begin().unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE objects SET state=?1",
+                [serde_json::to_string(&renamed).unwrap()],
+            )
+            .unwrap();
+        store.update_names(68, &[1], &renamed.paths).unwrap();
+        store.commit(&serde_json::json!([]), &[]).unwrap();
+        drop(store);
+        let store = Store::open(&path.0, &binding, 0).unwrap();
+        assert_eq!(names(&store).as_deref(), Some("更新助手.exe"));
+        store
+            .conn
+            .execute(
+                "UPDATE objects SET state=?1",
+                [serde_json::to_string(&original).unwrap()],
+            )
+            .unwrap();
+        assert_eq!(names(&store), None);
+        drop(store);
+        let store = Store::open(&path.0, &binding, 0).unwrap();
+        assert_eq!(
+            names(&store).as_deref(),
+            Some("mumu挂机助手.exe\n备用助手.exe")
+        );
+        store.conn.execute("DELETE FROM objects", []).unwrap();
+        assert_eq!(names(&store), None, "deletion removes derived names");
+    }
+
+    #[test]
+    fn names_keep_unicode_folding_and_lossy_utf16_matching() {
+        let path = database();
+        let store = Store::open(&path.0, &serde_json::json!({}), 0).unwrap();
+        let mut paths = state(&[r"D:\UPPER\ÄBC-Σ-MuMu.exe"]).paths;
+        paths.push(vec![68, 58, 92, 0xd800, 65]);
+        store.update_names(68, &[1], &paths).unwrap();
+        assert_eq!(names(&store).as_deref(), Some("äbc-σ-mumu.exe\n�a"));
     }
 }

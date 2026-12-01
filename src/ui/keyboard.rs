@@ -15,6 +15,25 @@ pub(super) fn keyboard_events(state: &State) -> Subscription<Message> {
         iced::event::listen_with(keyboard_message_recording)
     } else {
         iced::event::listen_with(keyboard_message_app)
+            .with(state.files_mode && state.provider_mode.is_none() && !state.query.is_empty())
+            .filter_map(file_mode_keyboard_message)
+    }
+}
+
+pub(super) fn file_mode_keyboard_message(
+    (editing_query, message): (bool, Message),
+) -> Option<Message> {
+    // Capture the input state before Iced processes this key. Deleting the last
+    // character can publish QueryChanged("") before the app receives Backspace.
+    if editing_query
+        && matches!(
+            message,
+            Message::KeyPressed(Key::Named(Named::Backspace), ..)
+        )
+    {
+        None
+    } else {
+        Some(message)
     }
 }
 
@@ -39,6 +58,20 @@ fn keyboard_message_with_status(
     recording: bool,
     status: iced_core::event::Status,
 ) -> Option<Message> {
+    if !recording
+        && matches!(
+            &event,
+            iced::event::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Backspace),
+                repeat: true,
+                ..
+            })
+        )
+    {
+        // Holding Backspace still edits text in the widget; mode cancellation
+        // requires two distinct presses.
+        return None;
+    }
     if should_route_event(&event, status) {
         keyboard_message(event, recording)
     } else {
@@ -322,5 +355,45 @@ mod alt_digit_tests {
             keyboard_message_with_status(event, false, iced_core::event::Status::Captured,),
             Some(Message::KeyPressed(Key::Named(Named::ArrowLeft), ..))
         ));
+    }
+
+    #[test]
+    fn holding_backspace_does_not_count_as_two_presses() {
+        let mut state = test_state("");
+        state.files_mode = true;
+        let event = |repeat| {
+            iced::event::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Backspace),
+                modified_key: Key::Named(Named::Backspace),
+                physical_key: Physical::Code(Code::Backspace),
+                location: iced::keyboard::Location::Standard,
+                modifiers: Modifiers::empty(),
+                text: None,
+                repeat,
+            })
+        };
+        let first =
+            keyboard_message_with_status(event(false), false, iced_core::event::Status::Captured)
+                .unwrap();
+        let _ = update(&mut state, first);
+        for _ in 0..10 {
+            assert!(keyboard_message_with_status(
+                event(true),
+                false,
+                iced_core::event::Status::Captured
+            )
+            .is_none());
+        }
+        assert!(state.files_mode);
+        let second =
+            keyboard_message_with_status(event(false), false, iced_core::event::Status::Captured)
+                .unwrap();
+        let _ = update(&mut state, second);
+        assert!(!state.files_mode);
+        assert!(
+            keyboard_message_with_status(event(true), true, iced_core::event::Status::Captured)
+                .is_some(),
+            "录制快捷键时保留完整事件"
+        );
     }
 }

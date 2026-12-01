@@ -55,6 +55,7 @@ impl State {
         self.file_search_controller.cancel_query();
         self.file_query_generation = self.file_query_generation.wrapping_add(1);
         self.file_query_in_flight = false;
+        self.file_query_has_response = false;
         self.file_query_dirty = false;
         self.file_results.clear();
     }
@@ -74,7 +75,7 @@ impl State {
     /// 文件变化可以比一次查询更快；最多保留一个在途查询，变化只记在
     /// dirty 标记中，当前响应落地后再补一次，不会为每个 revision 排队线程。
     pub(super) fn request_file_search_refresh(&mut self) {
-        // 这是 metadata revision 专用入口。隐藏、设置页、工具窗和 Provider
+        // 隐藏、设置页、工具窗和 Provider
         // 面板都不需要把后台变化重新跑一遍全库；show_launcher 在恢复主搜索
         // 窗口时会通过显式 request_file_search 取最新结果。
         if !self.files_mode
@@ -234,6 +235,7 @@ impl State {
 
     /// 应用后台结果：Query/索引代际核对后合并链接/文件/网页槽位。
     /// 非空 Query 的最终列表全部由此落地（`refresh_results` 不再内联一份）。
+    /// 返回是否需要重新定位滚动；过期响应和同代际文件刷新保持当前位置。
     pub(super) fn apply_app_search_ready(
         &mut self,
         generation: u64,
@@ -241,7 +243,7 @@ impl State {
         hits: Vec<SearchResult>,
         elapsed_us: u128,
         index_generation: u64,
-    ) {
+    ) -> bool {
         if generation != self.app_query_generation
             || query != self.query
             || index_generation != self.index_generation
@@ -252,7 +254,7 @@ impl State {
                     self.app_query_generation, self.index_generation
                 )
             });
-            return;
+            return false;
         }
         let q_norm = search::normalize_for_index(&self.query);
         let mut hits = self.merge_aux_hits(hits, &q_norm);
@@ -306,10 +308,24 @@ impl State {
             prepend_dependency_status(&mut hits, &self.file_results);
         }
         prepend_direct_path_results(&mut hits, &self.direct_path_results);
+        let preserve_navigation = self.files_mode
+            && self.displayed_file_query_generation == Some(self.file_query_generation);
+        let selected = if preserve_navigation {
+            self.results
+                .get(self.selected)
+                .and_then(|selected| hits.iter().position(|hit| hit.item.id == selected.item.id))
+                .unwrap_or_else(|| self.selected.min(hits.len().saturating_sub(1)))
+        } else {
+            0
+        };
         self.results = hits;
-        self.selected = 0;
-        self.navigation_mode = NavigationMode::Input;
-        self.hover_suppressed = false;
+        self.selected = selected;
+        if !preserve_navigation {
+            self.navigation_mode = NavigationMode::Input;
+            self.hover_suppressed = false;
+        }
+        self.displayed_file_query_generation =
+            self.files_mode.then_some(self.file_query_generation);
         // 结果落地才恢复「可启动」资格：Enter / Alt+数字 / 点击共用这一个判定。
         self.results_stale = false;
         let top = self
@@ -324,6 +340,7 @@ impl State {
                 self.epoch
             )
         });
+        !preserve_navigation
     }
 
     /// 最终列表组装的唯一实现。
@@ -371,38 +388,31 @@ impl State {
             }
         }
         hits.truncate(search::MAX_RESULTS);
-        if !is_url
+        if !self.files_mode
+            && !is_url
             && !q_norm.is_empty()
             && app::actions::direct_path_candidate(&self.query).is_none()
         {
-            // 文件模式已把文件命中置顶：再插网页槽位会打散文件列表。
-            let files_mode_has_files = self.files_mode
-                && hits.iter().any(|h| {
-                    h.item.source == "file-search"
-                        || h.item.source == "file-search-raw"
-                });
-            if !files_mode_has_files {
-                let has_app_like = hits
-                    .iter()
-                    .any(|h| h.item.source != "browser" && h.item.source != "websearch");
-                if has_app_like {
-                    if let Some(web) = app::web::build_primary_search_hit(
-                        self.query.trim(),
-                        preferred.as_deref(),
-                        &self.icon_dir,
-                        search_template.as_deref(),
-                    ) {
-                        hits = app::web::insert_at_slot(hits, web, app::web::WEB_SEARCH_SLOT);
-                    }
-                } else {
-                    hits = app::web::build_search_hits(
-                        self.query.trim(),
-                        preferred.as_deref(),
-                        &self.icon_dir,
-                        search_template.as_deref(),
-                    );
-                    hits = search::rerank(hits, search::MAX_RESULTS);
+            let has_app_like = hits
+                .iter()
+                .any(|h| h.item.source != "browser" && h.item.source != "websearch");
+            if has_app_like {
+                if let Some(web) = app::web::build_primary_search_hit(
+                    self.query.trim(),
+                    preferred.as_deref(),
+                    &self.icon_dir,
+                    search_template.as_deref(),
+                ) {
+                    hits = app::web::insert_at_slot(hits, web, app::web::WEB_SEARCH_SLOT);
                 }
+            } else {
+                hits = app::web::build_search_hits(
+                    self.query.trim(),
+                    preferred.as_deref(),
+                    &self.icon_dir,
+                    search_template.as_deref(),
+                );
+                hits = search::rerank(hits, search::MAX_RESULTS);
             }
         }
         self.cache_detected_search_template(search_template.is_none(), preferred.as_deref());

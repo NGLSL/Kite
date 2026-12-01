@@ -60,6 +60,7 @@ pub(super) fn search_row<'a>(state: &'a State, tokens: ThemeTokens) -> Element<'
             .spacing(8.0)
             .align_y(alignment::Alignment::Center)
     } else if state.files_mode {
+        let exit_armed = state.file_mode_exit_armed;
         let files_chip = button(
             text("📁 文件")
                 .size(11.5)
@@ -70,13 +71,13 @@ pub(super) fn search_row<'a>(state: &'a State, tokens: ThemeTokens) -> Element<'
         .on_press(Message::ToggleFiles)
         .style(move |_t, _s| button::Style {
             background: Some(Background::Color(Color {
-                a: 0.15,
+                a: if exit_armed { 0.3 } else { 0.15 },
                 ..tokens.accent
             })),
             text_color: tokens.accent,
             border: Border {
                 color: Color {
-                    a: 0.35,
+                    a: if exit_armed { 0.85 } else { 0.35 },
                     ..tokens.accent
                 },
                 width: 1.0,
@@ -216,6 +217,12 @@ pub(super) fn search_row<'a>(state: &'a State, tokens: ThemeTokens) -> Element<'
 fn search_placeholder(state: &State) -> String {
     if let Some(act) = &state.provider_mode {
         provider_meta(&act.provider_id).placeholder.to_string()
+    } else if state.files_mode {
+        if state.file_mode_exit_armed {
+            "再按一次退格退出文件搜索".to_string()
+        } else {
+            "搜索文件名…".to_string()
+        }
     } else {
         let samples = enabled_plugin_samples(state);
         if samples.is_empty() {
