@@ -533,19 +533,19 @@
       "notes": "无历史时两候选都应出现（顺序按基础分/短名等）"
     },
     {
-      "id": "pin-protection-with-history",
+      "id": "pin-precedes-exact-with-history",
       "family": "preference",
       "query": "chrome",
       "fixture": "default",
-      "expected_top": "fx-chrome",
-      "expected_in_top5": ["fx-chrome"],
-      "forbidden_top": ["fx-chrome-remote"],
+      "expected_top": "fx-chrome-remote",
+      "expected_in_top5": ["fx-chrome-remote", "fx-chrome"],
+      "forbidden_top": [],
       "history": {
         "pinned": ["fx-chrome-remote"],
         "usage": { "fx-chrome-remote": 30 }
       },
       "status": "required",
-      "notes": "Pin+历史不得越过 Name Exact"
+      "notes": "已命中的置顶项优先于未置顶的精确匹配，两者继续保留在前排"
     },
     {
       "id": "typo-chorme-fuzzy",
