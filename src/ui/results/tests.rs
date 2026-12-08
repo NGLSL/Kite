@@ -10,6 +10,109 @@ use crate::model::ResultAction;
 use crate::ui::actions::menu_action;
 use crate::ui::MenuAction;
 
+#[test]
+fn editing_query_does_not_refocus_the_text_input() {
+    use crate::ui::interaction::update;
+    use crate::ui::Message;
+
+    let _guard = crate::ui::backend::PENDING_FULL_TEST_LOCK.lock().unwrap();
+    for files_mode in [false, true] {
+        let mut state = test_state("MuMu助手");
+        state.files_mode = files_mode;
+        state.query_log = false;
+        // 控件已维护插入后的光标；重复 focus 会将光标移到末尾。
+        let task = update(&mut state, Message::QueryChanged("MuMu挂机助手".into()));
+        assert_eq!(state.query, "MuMu挂机助手");
+        assert_eq!(task.units(), 1, "输入变化只应发出结果滚动操作");
+    }
+}
+
+#[test]
+fn pinned_file_moves_to_front_and_unpin_restores_order() {
+    use crate::model::{AppItem, SearchResult};
+    use crate::ui::actions::menu_entries;
+
+    let mut state = test_state("MuMu");
+    state.files_mode = true;
+    state.query_log = false;
+    state.history =
+        Some(crate::storage::HistoryDb::open(std::path::Path::new(":memory:")).unwrap());
+    let files: Vec<_> = (0..3)
+        .map(|i| {
+            SearchResult::scored(
+                AppItem::scanned(
+                    format!("file:{i}"),
+                    "MuMu挂机助手.exe".into(),
+                    format!(r"D:\Copies\{i}\MuMu挂机助手.exe"),
+                    None,
+                    None,
+                    "file-search",
+                ),
+                400,
+                "file",
+            )
+        })
+        .collect();
+    state.file_results = files.clone();
+    let item = files[2].item.clone();
+    let _ = menu_action(&mut state, item.clone(), MenuAction::TogglePin);
+    state.apply_app_search_ready(state.app_query_generation, "MuMu".into(), vec![], 0, 0);
+    assert_eq!(
+        state.results[0].item.id, item.id,
+        "第三条置顶后必须成为第一条"
+    );
+    assert!(menu_entries(&state, &item)
+        .iter()
+        .any(|(label, action)| label == "取消置顶" && *action == MenuAction::TogglePin));
+
+    // 同代际后台刷新也必须保留置顶顺序。
+    state.apply_app_search_ready(state.app_query_generation, "MuMu".into(), vec![], 0, 0);
+    assert_eq!(state.results[0].item.id, item.id);
+    let _ = menu_action(&mut state, item.clone(), MenuAction::TogglePin);
+    state.apply_app_search_ready(state.app_query_generation, "MuMu".into(), vec![], 0, 0);
+    assert_eq!(
+        state.results.iter().map(|r| &r.item.id).collect::<Vec<_>>(),
+        files.iter().map(|r| &r.item.id).collect::<Vec<_>>()
+    );
+    assert!(menu_entries(&state, &item)
+        .iter()
+        .any(|(label, action)| label == "置顶" && *action == MenuAction::TogglePin));
+}
+
+#[test]
+fn pinned_app_survives_file_merge_truncation() {
+    use crate::model::{AppItem, SearchResult};
+
+    let mut state = test_state("MuMu");
+    state.files_mode = true;
+    state.query_log = false;
+    state.file_results = (0..crate::search::MAX_RESULTS)
+        .map(|i| {
+            SearchResult::scored(
+                AppItem::scanned(
+                    format!("file:{i}"),
+                    format!("MuMu-{i}.txt"),
+                    format!(r"D:\Files\MuMu-{i}.txt"),
+                    None,
+                    None,
+                    "file-search",
+                ),
+                400,
+                "file",
+            )
+        })
+        .collect();
+    let mut app = settings_result();
+    app.item.id = "app:mumu".into();
+    state.pinned.insert(app.item.id.clone());
+
+    state.apply_app_search_ready(0, "MuMu".into(), vec![app], 0, 0);
+
+    assert_eq!(state.results.len(), crate::search::MAX_RESULTS);
+    assert_eq!(state.results[0].item.id, "app:mumu");
+    assert_eq!(state.results[1].item.id, "file:0", "普通命中保留原有顺序");
+}
+
 fn test_history(tag: &str) -> crate::storage::HistoryDb {
     let path = std::env::temp_dir().join(format!(
         "kite-results-{tag}-{}-{}.db",

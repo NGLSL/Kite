@@ -267,12 +267,12 @@ fn grid_dashboard<'a>(state: &'a State, tokens: ThemeTokens) -> Element<'a, Mess
         main_col = main_col.push(recent_col);
     }
 
-    // 分区 2：“已固定”（一排，最多 8 项）
+    // 分区 2：“已置顶”（一排，最多 8 项）
     if state.results.len() > state.grid_recent_count {
         let pinned_count = state.results.len() - state.grid_recent_count;
         let mut pinned_col = column![].spacing(6.0);
         pinned_col = pinned_col.push(
-            text("已固定")
+            text("已置顶")
                 .size(11.0)
                 .font(name_font())
                 .color(tokens.text_muted),

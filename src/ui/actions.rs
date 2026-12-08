@@ -20,7 +20,7 @@ pub(super) fn menu_entries(state: &State, item: &AppItem) -> Vec<(String, MenuAc
     if can_personalize_entry(item) {
         let pinned = state.pinned.contains(&item.id);
         entries.push((
-            if pinned { "取消固定" } else { "固定" }.to_string(),
+            if pinned { "取消置顶" } else { "置顶" }.to_string(),
             MenuAction::TogglePin,
         ));
         let demoted = state
@@ -213,7 +213,7 @@ pub(super) fn menu_action(state: &mut State, item: AppItem, action: MenuAction) 
         MenuAction::CopyName => return iced::clipboard::write(item.display_name),
         MenuAction::TogglePin => {
             let Some(db) = &mut state.history else {
-                return flash(state, "历史库不可用，无法修改固定状态");
+                return flash(state, "历史库不可用，无法修改置顶状态");
             };
             let r = if state.pinned.contains(&item.id) {
                 db.unpin_item(&item.id)
@@ -222,7 +222,7 @@ pub(super) fn menu_action(state: &mut State, item: AppItem, action: MenuAction) 
             };
             state.qlog(|| format!("ctx pin toggle ok={}", r.is_ok()));
             if let Err(error) = r {
-                return flash(state, &format!("保存固定状态失败：{error}"));
+                return flash(state, &format!("保存置顶状态失败：{error}"));
             }
             state.invalidate_prefs_cache();
             state.refresh_results();

@@ -1824,17 +1824,20 @@
     }
 
     #[test]
-    fn pin_does_not_stack_over_exact_in_unified_entry() {
+    fn pinned_match_precedes_exact_before_truncation() {
         let apps = vec![
             named_item("exact", "chrome"),
-            named_item("pinned", "chromium"),
+            named_item("pinned", "chrome portable"),
         ];
         let index = RetrievalIndex::build(&apps, &[]);
         let mut prefs = crate::history::Personalization::default();
         prefs.query_norm = "chrome".into();
         prefs.pinned.insert("pinned".into());
 
-        let hits = search_with_personalization(&index, "chrome", &[], Some(&prefs), MAX_RESULTS);
+        let hits = search_with_personalization(&index, "chrome", &[], Some(&prefs), 1);
+        assert_eq!(hits[0].item.id, "pinned");
+        prefs.pinned.clear();
+        let hits = search_with_personalization(&index, "chrome", &[], Some(&prefs), 1);
         assert_eq!(hits[0].item.id, "exact");
     }
 

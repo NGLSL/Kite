@@ -53,10 +53,8 @@ pub(super) fn handle(state: &mut State, message: Message) -> Task<Message> {
             state.request_file_search();
             state.refresh_results();
             state.hover_suppressed = false;
-            Task::batch([
-                sync_scroll(state),
-                iced::widget::operation::focus(state.input_id.clone()),
-            ])
+            // text_input 已持有焦点和编辑后的光标；重复 focus 会把光标移到末尾。
+            sync_scroll(state)
         }
         Message::ClearQuery => {
             state.file_mode_exit_armed = false;

@@ -304,6 +304,8 @@ impl State {
                 hits.insert(pos, cmd);
             }
         }
+        // 文件、网页和插件入口合并后统一应用置顶，保留各组内部的原始顺序。
+        hits.sort_by_key(|hit| !self.pinned.contains(&hit.item.id));
         if self.files_mode {
             prepend_dependency_status(&mut hits, &self.file_results);
         }
@@ -387,6 +389,8 @@ impl State {
                 hits = files;
             }
         }
+        // 文件与应用合并可能超出上限；先保留用户置顶的命中再截断。
+        hits.sort_by_key(|hit| !self.pinned.contains(&hit.item.id));
         hits.truncate(search::MAX_RESULTS);
         if !self.files_mode
             && !is_url

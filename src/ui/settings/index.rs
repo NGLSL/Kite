@@ -228,7 +228,7 @@ pub(super) fn index_card<'a>(state: &'a State, tokens: ThemeTokens) -> Element<'
             .size(13.0)
             .color(tokens.text_primary)
             .font(name_font()),
-        text("隐藏只影响应用建议；原有 Alias、固定和历史在恢复后继续有效。")
+        text("隐藏只影响应用建议；原有 Alias、置顶和历史在恢复后继续有效。")
             .size(12.0)
             .color(tokens.text_muted),
     ]

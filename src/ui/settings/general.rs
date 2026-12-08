@@ -55,7 +55,7 @@ pub(super) fn general_card<'a>(state: &'a State, tokens: ThemeTokens) -> Element
             ),
             flow_row(
                 "清空使用历史",
-                "删除全部启动次数与查询配对，固定项不受影响".to_string(),
+                "删除全部启动次数与查询配对，置顶项不受影响".to_string(),
                 std_button("清空", Message::ClearHistory, tokens),
                 tokens,
             ),

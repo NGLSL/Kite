@@ -668,6 +668,14 @@ impl RetrievalIndex {
         demote_weak_tier_c(&mut ranked, &q_norm);
         let mut ranked = self.collapse_launch_groups(ranked, personalization);
         ranked.sort_by(cmp_ranked_hit);
+        if let Some(prefs) = personalization {
+            // 置顶是用户明确指定的顺序，须在截断前优先保留；各组内沿用原排序。
+            ranked.sort_by_key(|hit| {
+                !self
+                    .doc(hit.doc_id)
+                    .is_some_and(|doc| prefs.pinned.contains(&doc.item.id))
+            });
+        }
         ranked.truncate(max_results);
         ranked
     }
